@@ -47,7 +47,8 @@
           "bluetoothAlwaysPermission": "Allow Test Attendly to use Bluetooth to connect and send attendance data to the ESP32 device."
         }
       ],
-      "./plugins/withAndroidBlePermissions"
+      "./plugins/withAndroidBlePermissions",
+      "./plugins/withWindowsCmakePath"
     ]
   }
 }
