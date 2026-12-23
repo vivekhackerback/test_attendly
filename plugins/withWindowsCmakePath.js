@@ -13,7 +13,7 @@ if (System.properties['os.name'].toLowerCase().contains('windows')) {
 const WINDOWS_APP_CMAKE_ARGS_SNIPPET = `        if (System.properties['os.name'].toLowerCase().contains('windows')) {
             externalNativeBuild {
                 cmake {
-                    arguments "-DCMAKE_OBJECT_PATH_MAX=200"
+                    arguments "-DCMAKE_OBJECT_PATH_MAX=240"
                 }
             }
         }`;
