@@ -1,4 +1,4 @@
-import { AppState, PermissionsAndroid, Platform } from 'react-native';
+import { Alert, AppState, Linking, PermissionsAndroid, Platform } from 'react-native';
 import { BleError, BleManager, Device, State, Subscription } from 'react-native-ble-plx';
 import { ESP32_CONFIG } from '../constants/esp32';
 import { AttendancePayload } from '../types/attendance';
@@ -161,7 +161,119 @@ async function checkAndRequestPermissions(): Promise<void> {
 }
 
 /**
+ * Prompts the user with a dialog to enable Bluetooth, attempts native enable / opens
+ * Bluetooth settings if needed, and resolves once the adapter reaches PoweredOn.
+ */
+async function promptAndWaitForBluetoothOn(manager: BleManager): Promise<void> {
+  console.log('[BLE] Bluetooth is OFF. Showing Enable Bluetooth dialog...');
+
+  const userAccepted = await new Promise<boolean>((resolve) => {
+    Alert.alert(
+      'Bluetooth is Turned Off',
+      'Enable Bluetooth to scan for nearby ESP32 devices.',
+      [
+        {
+          text: 'Cancel',
+          style: 'cancel',
+          onPress: () => resolve(false),
+        },
+        {
+          text: 'Enable Bluetooth',
+          onPress: () => resolve(true),
+        },
+      ],
+      { cancelable: false }
+    );
+  });
+
+  if (!userAccepted) {
+    console.log('[BLE] User cancelled Enable Bluetooth dialog.');
+    throw new Error('Bluetooth is turned OFF.');
+  }
+
+  if (Platform.OS === 'android') {
+    try {
+      console.log('[BLE] Attempting manager.enable() on Android...');
+      await withTimeout(
+        manager.enable(),
+        5000,
+        'Native Bluetooth enable request timed out.'
+      );
+      const stateAfterEnable = await manager.state();
+      console.log('[BLE] Bluetooth state after manager.enable():', stateAfterEnable);
+      if (stateAfterEnable === State.PoweredOn) {
+        return;
+      }
+    } catch (enableErr) {
+      logBleError('manager.enable() unavailable or rejected; opening Bluetooth Settings', enableErr);
+    }
+
+    await Linking.sendIntent('android.settings.BLUETOOTH_SETTINGS').catch(() =>
+      Linking.openSettings()
+    );
+  } else {
+    await Linking.openSettings();
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let stateSub: Subscription | null = null;
+    let appStateSub: { remove: () => void } | null = null;
+
+    const cleanup = () => {
+      clearTimeout(timeout);
+      queueMicrotask(() => stateSub?.remove());
+      appStateSub?.remove();
+    };
+
+    const finishSuccess = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+
+    const finishError = (message: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(message));
+    };
+
+    const timeout = setTimeout(() => {
+      finishError('Bluetooth is turned OFF.');
+    }, 30000);
+
+    stateSub = manager.onStateChange((nextState) => {
+      if (settled) return;
+      console.log('[BLE] Bluetooth state while waiting to enable:', nextState);
+      if (nextState === State.PoweredOn) {
+        finishSuccess();
+      }
+    }, true);
+
+    appStateSub = AppState.addEventListener('change', (nextAppState) => {
+      if (settled || nextAppState !== 'active') return;
+      manager
+        .state()
+        .then((latestState) => {
+          console.log('[BLE] Bluetooth state on return to app:', latestState);
+          if (latestState === State.PoweredOn) {
+            finishSuccess();
+          } else if (latestState === State.PoweredOff) {
+            finishError('Bluetooth is turned OFF.');
+          }
+        })
+        .catch((err) => {
+          logBleError('Failed to check Bluetooth state on return', err);
+        });
+    });
+  });
+}
+
+/**
  * Checks BLE support and waits briefly if adapter state is Unknown/Resetting.
+ * Prompts the user to enable Bluetooth if it is PoweredOff.
  */
 async function checkBleSupportAndEnabled(manager: BleManager): Promise<void> {
   console.log('[BLE] Checking BLE support and adapter state...');
@@ -187,10 +299,11 @@ async function checkBleSupportAndEnabled(manager: BleManager): Promise<void> {
   }
 
   if (currentState === State.PoweredOff) {
-    throw new Error('Bluetooth is turned OFF.');
+    await promptAndWaitForBluetoothOn(manager);
+    return;
   }
 
-  await new Promise<void>((resolve, reject) => {
+  const readyOrOffState = await new Promise<State>((resolve, reject) => {
     let settled = false;
     let subscription: Subscription | null = null;
 
@@ -210,10 +323,10 @@ async function checkBleSupportAndEnabled(manager: BleManager): Promise<void> {
       if (settled) return;
       console.log('[BLE] Bluetooth state changed:', nextState);
 
-      if (nextState === State.PoweredOn) {
+      if (nextState === State.PoweredOn || nextState === State.PoweredOff) {
         settled = true;
         cleanup();
-        resolve();
+        resolve(nextState);
       } else if (nextState === State.Unsupported) {
         settled = true;
         cleanup();
@@ -222,13 +335,13 @@ async function checkBleSupportAndEnabled(manager: BleManager): Promise<void> {
         settled = true;
         cleanup();
         reject(new Error('Bluetooth permission denied.'));
-      } else if (nextState === State.PoweredOff) {
-        settled = true;
-        cleanup();
-        reject(new Error('Bluetooth is turned OFF.'));
       }
     }, true);
   });
+
+  if (readyOrOffState === State.PoweredOff) {
+    await promptAndWaitForBluetoothOn(manager);
+  }
 }
 
 /**
