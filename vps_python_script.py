@@ -573,6 +573,7 @@ def configure_gradle_properties():
         "org.gradle.caching": "true",
         "org.gradle.workers.max": "6",
         "org.gradle.jvmargs": "-Xmx6g -XX:MaxMetaspaceSize=1g",
+        "reactNativeArchitectures": "armeabi-v7a,arm64-v8a",
     }
 
     lines = props_file.read_text(encoding="utf-8").splitlines()

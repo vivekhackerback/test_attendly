@@ -1,5 +1,5 @@
 import { Alert, AppState, Linking, PermissionsAndroid, Platform } from 'react-native';
-import { BleError, BleManager, Device, State, Subscription } from 'react-native-ble-plx';
+import { BleError, BleManager, Device, ScanMode, State, Subscription } from 'react-native-ble-plx';
 import { ESP32_CONFIG } from '../constants/esp32';
 import { AttendancePayload } from '../types/attendance';
 import { base64ToUtf8, utf8ToBase64 } from '../utils/base64';
@@ -9,8 +9,25 @@ export interface BleDiagnosticSession {
   device: Device;
 }
 
+let sharedBleManager: BleManager | null = null;
 let activeScanInProgress = false;
 let inFlightPermissionRequest: Promise<void> | null = null;
+
+function getOrCreateBleManager(): BleManager {
+  if (sharedBleManager) {
+    console.log('[BLE] BLE manager initialized: true (reusing existing instance)');
+    return sharedBleManager;
+  }
+  try {
+    sharedBleManager = new BleManager();
+    console.log('[BLE] BLE manager initialized: true (new instance)');
+    return sharedBleManager;
+  } catch (initError) {
+    console.log('[BLE] BLE manager initialized: false');
+    logBleError('BLE manager initialization failed', initError);
+    throw new Error('BLE manager initialization failed.');
+  }
+}
 
 function formatBleErrorDetails(error: unknown): Record<string, unknown> {
   if (error && typeof error === 'object') {
@@ -114,7 +131,13 @@ async function checkAndRequestPermissions(): Promise<void> {
     console.log('[BLE] Permission request started.');
     console.log('[BLE] Requesting missing permissions:', missingPermissions);
 
-    const results = await PermissionsAndroid.requestMultiple(missingPermissions);
+    const results: Record<string, string> = {};
+    for (const permission of missingPermissions) {
+      console.log(`[BLE] Requesting permission: ${permission}...`);
+      const result = await PermissionsAndroid.request(permission);
+      results[permission] = result;
+      console.log(`[BLE] Permission result for ${permission}:`, result);
+    }
 
     console.log('[BLE] Permission request completed.');
 
@@ -123,7 +146,6 @@ async function checkAndRequestPermissions(): Promise<void> {
 
     for (const permission of missingPermissions) {
       const result = results[permission];
-      console.log(`[BLE] Permission result for ${permission}:`, result);
 
       if (result === PermissionsAndroid.RESULTS.GRANTED) {
         continue;
@@ -345,24 +367,37 @@ async function checkBleSupportAndEnabled(manager: BleManager): Promise<void> {
 }
 
 /**
- * Starts a single BLE scan and discovers the configured ESP32 device.
+ * Starts a single BLE scan in LowLatency mode and discovers the configured ESP32 device.
  */
-function scanForEsp32(manager: BleManager): Promise<Device> {
+async function scanForEsp32(manager: BleManager): Promise<Device> {
   if (activeScanInProgress) {
     console.log('[BLE] Stopping previous active scan before starting a new one...');
     manager.stopDeviceScan();
     activeScanInProgress = false;
   }
 
+  const stateBeforeScan = await withTimeout(
+    manager.state(),
+    5000,
+    'Timed out reading Bluetooth adapter state before scanning.'
+  );
+  console.log('[BLE] Bluetooth adapter state before scanning:', stateBeforeScan);
+
+  if (stateBeforeScan !== State.PoweredOn) {
+    await checkBleSupportAndEnabled(manager);
+  }
+
   console.log('[BLE] Starting BLE scan...', {
     targetName: ESP32_CONFIG.DEVICE_NAME,
     targetServiceUUID: ESP32_CONFIG.SERVICE_UUID,
+    scanMode: 'LowLatency',
     timeoutMs: ESP32_CONFIG.SCAN_TIMEOUT_MS,
   });
 
   return new Promise<Device>((resolve, reject) => {
     let settled = false;
     activeScanInProgress = true;
+    const seenDevices = new Map<string, string>();
 
     const stopScan = () => {
       if (activeScanInProgress) {
@@ -375,45 +410,66 @@ function scanForEsp32(manager: BleManager): Promise<Device> {
       if (settled) return;
       settled = true;
       stopScan();
+      console.log('[BLE] ESP32 found: false (scan timed out)');
+      console.log(`[BLE] Total unique BLE devices seen during scan: ${seenDevices.size}`);
       const timeoutErr = new Error('Bluetooth scan timed out. ESP32 device not found.');
       logBleError('Scan timeout', timeoutErr);
       reject(timeoutErr);
     }, ESP32_CONFIG.SCAN_TIMEOUT_MS);
 
     try {
-      manager.startDeviceScan(null, null, (error, device) => {
-        if (settled) return;
+      manager.startDeviceScan(
+        null,
+        { scanMode: ScanMode.LowLatency, allowDuplicates: true },
+        (error, device) => {
+          if (settled) return;
 
-        if (error) {
-          settled = true;
-          clearTimeout(timeout);
-          stopScan();
-          logBleError('BLE scan failed', error);
-          reject(new Error(`BLE scan failed: ${error.reason || error.message}`));
-          return;
+          if (error) {
+            settled = true;
+            clearTimeout(timeout);
+            stopScan();
+            logBleError('BLE scan failed', error);
+            reject(new Error(`BLE scan failed: ${error.reason || error.message}`));
+            return;
+          }
+
+          if (!device) return;
+
+          const advertisedName = (device.name ?? device.localName ?? '').trim();
+          const deviceSummary = `${advertisedName}|${(device.serviceUUIDs ?? []).join(',')}`;
+          if (seenDevices.get(device.id) !== deviceSummary) {
+            seenDevices.set(device.id, deviceSummary);
+            console.log('[BLE] Discovered device:', {
+              name: device.name ?? null,
+              localName: device.localName ?? null,
+              id: device.id,
+              rssi: device.rssi ?? null,
+              serviceUUIDs: device.serviceUUIDs ?? [],
+            });
+          }
+
+          const hasMatchingName =
+            advertisedName.toLowerCase() === ESP32_CONFIG.DEVICE_NAME.toLowerCase();
+          const hasMatchingService =
+            device.serviceUUIDs?.some(
+              (uuid) => uuid.toLowerCase() === ESP32_CONFIG.SERVICE_UUID.toLowerCase()
+            ) ?? false;
+
+          if (hasMatchingName || hasMatchingService) {
+            console.log('[BLE] ESP32 found: true', {
+              deviceName: advertisedName || '(unnamed)',
+              deviceId: device.id,
+              rssi: device.rssi ?? null,
+              matchedBy: hasMatchingName ? 'name' : 'serviceUUID',
+            });
+            settled = true;
+            clearTimeout(timeout);
+            stopScan();
+            resolve(device);
+          }
         }
-
-        if (!device) return;
-
-        const advertisedName = device.name ?? device.localName ?? '';
-        const hasMatchingName = advertisedName === ESP32_CONFIG.DEVICE_NAME;
-        const hasMatchingService =
-          device.serviceUUIDs?.some(
-            (uuid) => uuid.toLowerCase() === ESP32_CONFIG.SERVICE_UUID.toLowerCase()
-          ) ?? false;
-
-        if (hasMatchingName || hasMatchingService) {
-          console.log('[BLE] ESP32 discovered:', {
-            deviceName: advertisedName || '(unnamed)',
-            deviceId: device.id,
-            serviceUUIDs: device.serviceUUIDs ?? [],
-          });
-          settled = true;
-          clearTimeout(timeout);
-          stopScan();
-          resolve(device);
-        }
-      });
+      );
+      console.log('[BLE] BLE scan started successfully.');
     } catch (startError) {
       settled = true;
       clearTimeout(timeout);
@@ -482,15 +538,14 @@ export async function runBluetoothDiagnostics(): Promise<BleDiagnosticSession> {
     // 1-3. Permissions (Bluetooth, Nearby Devices, Location)
     await checkAndRequestPermissions();
 
-    // 4. Initialize BLE Manager
-    try {
-      manager = new BleManager();
-      console.log('[BLE] BLE manager initialized:', true);
-    } catch (initError) {
-      console.log('[BLE] BLE manager initialized:', false);
-      logBleError('BLE manager initialization failed', initError);
-      throw new Error('BLE manager initialization failed.');
-    }
+    // 4. Initialize or reuse BLE Manager
+    manager = getOrCreateBleManager();
+    const stateAfterInit = await withTimeout(
+      manager.state(),
+      5000,
+      'Timed out reading Bluetooth adapter state after initialization.'
+    );
+    console.log('[BLE] Bluetooth adapter state after initialization:', stateAfterInit);
 
     // 5-6. Check BLE support and Bluetooth adapter state
     await checkBleSupportAndEnabled(manager);
@@ -538,7 +593,8 @@ export async function runBluetoothDiagnostics(): Promise<BleDiagnosticSession> {
 }
 
 /**
- * Cleanly stops scanning, disconnects, and destroys the BleManager instance.
+ * Cleanly stops active scanning and disconnects the ESP32 device while keeping
+ * the shared BleManager reusable across runs.
  */
 export async function destroyBleManager(manager: BleManager, device?: Device | null): Promise<void> {
   try {
@@ -551,10 +607,9 @@ export async function destroyBleManager(manager: BleManager, device?: Device | n
         logBleError('Device disconnect failed', err);
       });
     }
-    manager.destroy();
-    console.log('[BLE] BLE manager destroyed.');
+    console.log('[BLE] BLE scan/connection cleanup completed.');
   } catch (err) {
-    logBleError('BLE manager destroy failed', err);
+    logBleError('BLE cleanup failed', err);
   }
 }
 
