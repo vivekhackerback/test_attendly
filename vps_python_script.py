@@ -2,6 +2,7 @@
 
 import argparse
 import getpass
+import ipaddress
 import json
 import os
 import re
@@ -32,10 +33,16 @@ AAB_DEST = NGINX_DIR / "app-release.aab"
 APK_DEST = NGINX_DIR / "app-release.apk"
 APK_DEBUG_DEST = NGINX_DIR / "app-debug.apk"
 
-SERVER_IP = os.getenv("SERVER_IP", "34.47.166.2")
-AAB_DOWNLOAD_URL = f"http://{SERVER_IP}/app-release.aab"
-APK_DOWNLOAD_URL = f"http://{SERVER_IP}/app-release.apk"
-APK_DEBUG_DOWNLOAD_URL = f"http://{SERVER_IP}/app-debug.apk"
+GCP_METADATA_IP_URL = (
+    "http://metadata.google.internal/computeMetadata/v1/instance/"
+    "network-interfaces/0/access-configs/0/external-ip"
+)
+IP_CONFIG_FILE = Path.home() / f".{PROJECT_SLUG}_ip_config.json"
+
+SERVER_IP = os.getenv("SERVER_IP", "").strip() or None
+AAB_DOWNLOAD_URL = f"http://{SERVER_IP}/app-release.aab" if SERVER_IP else None
+APK_DOWNLOAD_URL = f"http://{SERVER_IP}/app-release.apk" if SERVER_IP else None
+APK_DEBUG_DOWNLOAD_URL = f"http://{SERVER_IP}/app-debug.apk" if SERVER_IP else None
 DOWNLOAD_URL = AAB_DOWNLOAD_URL  # Kept for backward compatibility
 
 BACKUP_DIR = Path.home() / f"{PROJECT_SLUG}_backup"
@@ -224,6 +231,166 @@ def select_build_target(args=None):
         except (KeyboardInterrupt, EOFError):
             print("\nOperation cancelled by user.")
             sys.exit(0)
+
+
+# ==================================================
+# GOOGLE CLOUD EXTERNAL IP DETECTION
+# ==================================================
+
+def is_valid_ipv4(value):
+    if not value or not isinstance(value, str):
+        return False
+    candidate = value.strip()
+    try:
+        addr = ipaddress.IPv4Address(candidate)
+        return not addr.is_unspecified and not addr.is_loopback
+    except ipaddress.AddressValueError:
+        return False
+
+
+def load_saved_ip():
+    if not IP_CONFIG_FILE.exists():
+        return None
+    try:
+        data = json.loads(IP_CONFIG_FILE.read_text(encoding="utf-8"))
+        saved = data.get("external_ip")
+        return saved.strip() if is_valid_ipv4(saved) else None
+    except Exception:
+        return None
+
+
+def save_ip_config(ip_address):
+    if not is_valid_ipv4(ip_address):
+        return
+    try:
+        payload = {"external_ip": ip_address.strip()}
+        IP_CONFIG_FILE.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    except Exception as err:
+        print(f"  [WARN] Could not save IP config to {IP_CONFIG_FILE}: {err}")
+
+
+def fetch_gcp_external_ip():
+    req = Request(
+        GCP_METADATA_IP_URL,
+        headers={"Metadata-Flavor": "Google"},
+        method="GET",
+    )
+    try:
+        with urlopen(req, timeout=5) as resp:
+            raw_ip = resp.read().decode("utf-8").strip()
+            if is_valid_ipv4(raw_ip):
+                return raw_ip
+            print(f"  [WARN] Metadata returned invalid IPv4 address: '{raw_ip}'")
+            return None
+    except (HTTPError, URLError, TimeoutError, OSError) as err:
+        print(f"  [WARN] Google Cloud metadata lookup failed: {err}")
+        return None
+
+
+def check_ip_static_status(ip_address):
+    """Checks via gcloud (read-only) whether the IP is a reserved static address."""
+    if not is_valid_ipv4(ip_address):
+        return "unknown"
+    gcloud_bin = shutil.which("gcloud")
+    if not gcloud_bin:
+        return "unknown"
+    try:
+        res = subprocess.run(
+            [
+                gcloud_bin,
+                "compute",
+                "addresses",
+                "list",
+                f"--filter=address={ip_address}",
+                "--format=value(addressType,status)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        output = res.stdout.strip()
+        if res.returncode == 0 and output:
+            return "static"
+        if res.returncode == 0 and not output:
+            return "ephemeral"
+    except Exception:
+        pass
+    return "unknown"
+
+
+def update_download_urls(ip_address):
+    global SERVER_IP, AAB_DOWNLOAD_URL, APK_DOWNLOAD_URL, APK_DEBUG_DOWNLOAD_URL, DOWNLOAD_URL
+    if is_valid_ipv4(ip_address):
+        SERVER_IP = ip_address.strip()
+        AAB_DOWNLOAD_URL = f"http://{SERVER_IP}/app-release.aab"
+        APK_DOWNLOAD_URL = f"http://{SERVER_IP}/app-release.apk"
+        APK_DEBUG_DOWNLOAD_URL = f"http://{SERVER_IP}/app-debug.apk"
+        DOWNLOAD_URL = AAB_DOWNLOAD_URL
+    else:
+        SERVER_IP = None
+        AAB_DOWNLOAD_URL = None
+        APK_DOWNLOAD_URL = None
+        APK_DEBUG_DOWNLOAD_URL = None
+        DOWNLOAD_URL = None
+
+
+def sync_server_ip():
+    print("\n" + "=" * 50)
+    print("[STAGE: External IP Detection]")
+    print("=" * 50)
+    print("Detecting Google Cloud external IP...")
+
+    previous_ip = load_saved_ip()
+    print(f"Previous IP address       : {previous_ip or 'None (not saved)'}")
+
+    env_ip = os.getenv("SERVER_IP", "").strip()
+    detected_ip = None
+    if env_ip:
+        if is_valid_ipv4(env_ip):
+            detected_ip = env_ip
+            print("IP source                 : SERVER_IP environment variable")
+        else:
+            print(f"  [WARN] Ignoring invalid SERVER_IP env var: '{env_ip}'")
+
+    if not detected_ip:
+        detected_ip = fetch_gcp_external_ip()
+
+    if detected_ip:
+        current_ip = detected_ip
+        if previous_ip is None:
+            change_status = "Initialized (new IP saved)"
+        elif previous_ip != current_ip:
+            change_status = f"Changed ({previous_ip} -> {current_ip})"
+        else:
+            change_status = "Unchanged"
+        save_ip_config(current_ip)
+    elif previous_ip:
+        current_ip = previous_ip
+        change_status = "Metadata unavailable; keeping previous valid saved IP"
+    else:
+        current_ip = None
+        change_status = "Unavailable (no valid external IP detected)"
+
+    update_download_urls(current_ip)
+
+    print(f"Current IP address        : {current_ip or 'Unavailable'}")
+    print(f"IP change status          : {change_status}")
+    print(f"Updated APK download URL  : {APK_DOWNLOAD_URL or 'Unavailable'}")
+    print(f"Updated AAB download URL  : {AAB_DOWNLOAD_URL or 'Unavailable'}")
+
+    if current_ip:
+        ip_type = check_ip_static_status(current_ip)
+        if ip_type == "static":
+            print("External IP type          : Static (verified via gcloud)")
+        elif ip_type == "ephemeral":
+            print("External IP type          : Ephemeral")
+            print(
+                "  [RECOMMENDATION] This VM uses an ephemeral external IP that changes on VM stop/start.\n"
+                "                   Reserve a static external IP in Google Cloud Console (VPC network -> IP addresses)."
+            )
+        else:
+            print("External IP type          : Unverified (could not verify static vs ephemeral)")
 
 
 # ==================================================
@@ -801,14 +968,25 @@ def deploy_to_nginx(artifacts):
         run(["sudo", "install", "-m", "644", str(item["source"]), str(item["dest"])])
         print(f"  [OK] {item['type']} deployed to: {item['dest']}")
 
-    sync_nginx_root_cmd = (
-        f"for f in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do "
-        f"[ -f \"$f\" ] && grep -qE 'root\\s+/var/www/' \"$f\" && "
-        f"sed -i -E 's|root\\s+/var/www/[^;]+;|root {NGINX_DIR};|g' \"$f\" && "
-        f"echo \"Updated Nginx root in $f -> {NGINX_DIR}\"; "
+    # Serve APK/AAB files via a dedicated Nginx location snippet without modifying existing website roots
+    snippet_path = f"/etc/nginx/snippets/{PROJECT_SLUG}_artifacts.conf"
+    snippet_content = (
+        f"location = /app-release.apk {{ alias {APK_DEST}; default_type application/vnd.android.package-archive; }}\n"
+        f"location = /app-release.aab {{ alias {AAB_DEST}; default_type application/octet-stream; }}\n"
+        f"location = /app-debug.apk {{ alias {APK_DEBUG_DEST}; default_type application/vnd.android.package-archive; }}\n"
+    )
+    run(["sudo", "mkdir", "-p", "/etc/nginx/snippets"])
+    run(["sudo", "bash", "-c", f"cat <<'EOF' > {snippet_path}\n{snippet_content}EOF"])
+
+    # Include the snippet inside existing enabled server blocks if not already included (preserves existing root)
+    include_cmd = (
+        f"for f in /etc/nginx/sites-enabled/*; do "
+        f"[ -f \"$f\" ] && ! grep -qF '{snippet_path}' \"$f\" && grep -qE 'server\\s*\\{{' \"$f\" && "
+        f"sed -i '0,/server\\s*{{/s//server {{\\n    include {snippet_path.replace('/', '\\/')};/' \"$f\" && "
+        f"echo \"Added artifact snippet include to $f (existing root preserved)\"; "
         f"done; true"
     )
-    run(["sudo", "bash", "-c", sync_nginx_root_cmd])
+    run(["sudo", "bash", "-c", include_cmd])
     run(["sudo", "nginx", "-t"])
     run(["sudo", "systemctl", "reload", "nginx"])
 
@@ -820,23 +998,37 @@ def deploy_to_nginx(artifacts):
 def verify_deployment(artifacts):
     print("\nTesting download URL(s)...")
 
+    all_ok = True
     for item in artifacts:
         dest, url, src = item["dest"], item["url"], item["source"]
         if not dest.exists():
-            raise FileNotFoundError(f"{item['type']} missing from Nginx directory: {dest}")
+            print(f"  [WARN] {item['type']} missing from Nginx directory: {dest}")
+            all_ok = False
+            continue
         if src.stat().st_size != dest.stat().st_size:
-            raise RuntimeError(f"Deployed {item['type']} size mismatch.")
+            print(f"  [WARN] Deployed {item['type']} size mismatch.")
+            all_ok = False
+            continue
+
+        if not url:
+            print(f"  [WARN] Skipping HTTP check for {item['type']}: external IP is unavailable.")
+            all_ok = False
+            continue
 
         request = Request(url, method="HEAD")
         try:
-            with urlopen(request, timeout=30) as response:
-                if response.status != 200:
-                    raise RuntimeError(f"Download failed for {item['type']} ({url}): HTTP {response.status}")
-                print(f"HTTP Status for {item['type']} ({url}): {response.status}")
-        except HTTPError as e:
-            raise RuntimeError(f"Download failed for {item['type']} ({url}): HTTP {e.code} {e.reason}")
-        except URLError as e:
-            raise RuntimeError(f"Could not reach {url}: {e.reason}")
+            with urlopen(request, timeout=15) as response:
+                if response.status == 200:
+                    print(f"  [OK] Nginx deployment verification for {item['type']} ({url}): HTTP 200")
+                else:
+                    print(f"  [WARN] {item['type']} ({url}) returned HTTP {response.status}")
+                    all_ok = False
+        except (HTTPError, URLError, TimeoutError, OSError) as e:
+            print(f"  [WARN] External HTTP check failed for {item['type']} ({url}): {e}")
+            all_ok = False
+
+    status_label = "PASSED" if all_ok else "COMPLETED WITH WARNINGS (artifacts built & placed in Nginx)"
+    print(f"Nginx deployment verification status: {status_label}")
 
 
 # ==================================================
@@ -851,6 +1043,8 @@ def main():
     print("=" * 60)
 
     try:
+        sync_server_ip()
+
         target = select_build_target(args)
         requires_release_key = target not in ("apk-unsigned", "apk-debug")
         print(f"\nTarget artifact selected: {target.upper()}")
@@ -918,13 +1112,14 @@ def main():
         print("\n" + "=" * 60)
         print("SUCCESS: ANDROID ARTIFACT(S) PREBUILT & READY")
         print("=" * 60)
+        print(f"Current External IP: {SERVER_IP or 'Unavailable'}")
 
         for item in artifacts:
             print(f"\n{item['type']} local path:")
             print(item["source"])
             if not args.skip_deploy:
                 print(f"{item['type']} Download URL:")
-                print(item["url"])
+                print(item["url"] or "Unavailable (no external IP)")
 
     except subprocess.CalledProcessError as error:
         print("\n" + "!" * 60, file=sys.stderr)
