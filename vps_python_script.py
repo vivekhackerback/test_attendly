@@ -558,6 +558,51 @@ def verify_android_project():
 
 
 # ==================================================
+# CONFIGURE GRADLE PROPERTIES
+# ==================================================
+
+def configure_gradle_properties():
+    print("\nConfiguring Gradle performance properties in android/gradle.properties...")
+    props_file = PROJECT / "android/gradle.properties"
+    if not props_file.exists():
+        raise FileNotFoundError(f"gradle.properties not found at {props_file}")
+
+    desired_props = {
+        "org.gradle.daemon": "true",
+        "org.gradle.parallel": "true",
+        "org.gradle.caching": "true",
+        "org.gradle.workers.max": "6",
+        "org.gradle.jvmargs": "-Xmx6g -XX:MaxMetaspaceSize=1g",
+    }
+
+    lines = props_file.read_text(encoding="utf-8").splitlines()
+    updated_keys = set()
+    new_lines = []
+
+    for line in lines:
+        stripped = line.strip()
+        matched_key = None
+        for key, value in desired_props.items():
+            if re.match(rf"^[#\s]*{re.escape(key)}\s*=", stripped):
+                matched_key = key
+                break
+        if matched_key:
+            if matched_key not in updated_keys:
+                new_lines.append(f"{matched_key}={desired_props[matched_key]}")
+                updated_keys.add(matched_key)
+        else:
+            new_lines.append(line)
+
+    for key, value in desired_props.items():
+        if key not in updated_keys:
+            new_lines.append(f"{key}={value}")
+
+    props_file.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    for key, value in desired_props.items():
+        print(f"  [OK] {key}={value}")
+
+
+# ==================================================
 # CONFIGURE RELEASE SIGNING IN GRADLE
 # ==================================================
 
@@ -641,7 +686,7 @@ def build_artifacts(env, target, arch=None):
             old_file.unlink(missing_ok=True)
 
     gradle_cmd = "./gradlew" if sys.platform != "win32" else "gradlew.bat"
-    cmd = [gradle_cmd, *tasks, "--no-daemon", "--no-build-cache"]
+    cmd = [gradle_cmd, *tasks, "--build-cache"]
     if arch:
         cmd.append(f"-PreactNativeArchitectures={arch}")
 
@@ -845,6 +890,7 @@ def main():
         run_android_prebuild()
         sync_android_version(forced_code=forced_code)
         verify_android_project()
+        configure_gradle_properties()
 
         if requires_release_key:
             configure_release_signing(env)
