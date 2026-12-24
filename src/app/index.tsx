@@ -1,6 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState,
+  Linking,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,6 +13,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { DEFAULT_EMPLOYEE_ID } from '../constants/esp32';
 import {
   BleDiagnosticSession,
+  BLUETOOTH_SETTINGS_INSTRUCTION,
+  BluetoothPermissionError,
+  checkBluetoothPermissionsGranted,
   destroyBleManager,
   runBluetoothDiagnostics,
   sendPayloadToEsp32,
@@ -46,6 +51,7 @@ export default function HomeScreen() {
   const [gpsStatus, setGpsStatus] = useState<SensorCheckStatus>('idle');
   const [bluetoothStatus, setBluetoothStatus] = useState<SensorCheckStatus>('idle');
   const [notification, setNotification] = useState<NotificationState | null>(null);
+  const [needsBluetoothSettings, setNeedsBluetoothSettings] = useState(false);
   const [statusLog, setStatusLog] = useState<StatusLogItem[]>([]);
   const [generatedPayload, setGeneratedPayload] = useState<AttendancePayload | null>(null);
   const [esp32Ack, setEsp32Ack] = useState<string | null>(null);
@@ -57,12 +63,57 @@ export default function HomeScreen() {
     ]);
   };
 
+  useEffect(() => {
+    if (!needsBluetoothSettings) return;
+
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active') return;
+
+      checkBluetoothPermissionsGranted()
+        .then(({ granted }) => {
+          if (granted) {
+            setNeedsBluetoothSettings(false);
+            setBluetoothStatus('idle');
+            setNotification({
+              message: 'Bluetooth permissions granted ✓ Tap SUBMIT TO ESP32 to continue.',
+              tone: 'success',
+            });
+            appendLog('Bluetooth permissions granted ✓', 'success');
+          } else {
+            setNeedsBluetoothSettings(true);
+            setBluetoothStatus('failed');
+            setNotification({
+              message: BLUETOOTH_SETTINGS_INSTRUCTION,
+              tone: 'error',
+            });
+          }
+        })
+        .catch(() => {
+          setBluetoothStatus('failed');
+        });
+    });
+
+    return () => subscription.remove();
+  }, [needsBluetoothSettings]);
+
+  const handleOpenAppSettings = async () => {
+    try {
+      await Linking.openSettings();
+    } catch {
+      setNotification({
+        message: 'Unable to open Android App Settings automatically.',
+        tone: 'error',
+      });
+    }
+  };
+
   const handleSubmit = async () => {
     if (isProcessing) return;
 
     setIsProcessing(true);
     setGpsStatus('checking');
     setBluetoothStatus('idle');
+    setNeedsBluetoothSettings(false);
     setNotification(null);
     setStatusLog([]);
     setGeneratedPayload(null);
@@ -99,9 +150,15 @@ export default function HomeScreen() {
         appendLog('ESP32 Connected ✓', 'success');
       } catch (err) {
         setBluetoothStatus('failed');
-        const reason = err instanceof Error ? err.message : 'Bluetooth diagnostic failed.';
-        setNotification({ message: reason, tone: 'error' });
-        appendLog(reason, 'error');
+        if (err instanceof BluetoothPermissionError) {
+          setNeedsBluetoothSettings(true);
+          setNotification({ message: BLUETOOTH_SETTINGS_INSTRUCTION, tone: 'error' });
+          appendLog(BLUETOOTH_SETTINGS_INSTRUCTION, 'error');
+        } else {
+          const reason = err instanceof Error ? err.message : 'Bluetooth diagnostic failed.';
+          setNotification({ message: reason, tone: 'error' });
+          appendLog(reason, 'error');
+        }
         return;
       }
 
@@ -200,6 +257,18 @@ export default function HomeScreen() {
             >
               {notification.message}
             </Text>
+            {needsBluetoothSettings && (
+              <Pressable
+                style={({ pressed }) => [
+                  styles.settingsButton,
+                  pressed && styles.settingsButtonPressed,
+                ]}
+                onPress={handleOpenAppSettings}
+                accessibilityRole="button"
+              >
+                <Text style={styles.settingsButtonText}>Open App Settings</Text>
+              </Pressable>
+            )}
           </View>
         )}
 
@@ -400,6 +469,22 @@ const styles = StyleSheet.create({
   },
   notificationTextError: {
     color: '#991B1B',
+  },
+  settingsButton: {
+    marginTop: 10,
+    backgroundColor: '#991B1B',
+    borderRadius: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+  },
+  settingsButtonPressed: {
+    backgroundColor: '#7F1D1D',
+  },
+  settingsButtonText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '700',
   },
   sectionCard: {
     backgroundColor: '#FFFFFF',

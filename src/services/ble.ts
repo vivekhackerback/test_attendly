@@ -19,7 +19,6 @@ export interface BleDiagnosticsOptions {
 
 let sharedBleManager: BleManager | null = null;
 let activeScanInProgress = false;
-let inFlightPermissionRequest: Promise<void> | null = null;
 
 function getOrCreateBleManager(): BleManager {
   if (sharedBleManager) {
@@ -78,94 +77,71 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
   });
 }
 
-async function requestSinglePermissionWithFallback(
-  permission: (typeof PermissionsAndroid.PERMISSIONS)[keyof typeof PermissionsAndroid.PERMISSIONS],
-  shortName: string,
-  onStatus?: BleStatusCallback
-): Promise<string> {
-  // Allow MainActivity focus to settle after any preceding GPS permission dialog
-  await new Promise((resolve) => setTimeout(resolve, 150));
+export class BluetoothPermissionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BluetoothPermissionError';
+  }
+}
 
-  return new Promise<string>((resolve) => {
-    let settled = false;
+export const BLUETOOTH_SETTINGS_INSTRUCTION =
+  'Please allow Bluetooth Scan (Nearby Devices) permission in Android App Settings, then return to Test Attendly.';
 
-    const fallbackTimer = setTimeout(() => {
-      if (settled) return;
-      console.warn(
-        `[BLE] PermissionsAndroid.request(${shortName}) did not return within 5s; offering App Settings fallback.`
-      );
-      onStatus?.(`${shortName} prompt stalled — tap Open Settings to allow`, 'error');
+/**
+ * Returns the runtime Android permissions required for BLE on the current OS version.
+ */
+export function getRequiredBluetoothPermissions() {
+  if (Platform.OS !== 'android') {
+    return [];
+  }
+  const apiLevel =
+    typeof Platform.Version === 'number' ? Platform.Version : Number(Platform.Version);
 
-      Alert.alert(
-        'Nearby Devices Permission Required',
-        `Please allow "${shortName}" (Nearby devices) in Android App Settings, then return to Test Attendly.`,
-        [
-          {
-            text: 'Cancel',
-            style: 'cancel',
-            onPress: () => {
-              if (settled) return;
-              settled = true;
-              resolve(PermissionsAndroid.RESULTS.DENIED);
-            },
-          },
-          {
-            text: 'Open Settings',
-            onPress: () => {
-              const sub = AppState.addEventListener('change', (nextState) => {
-                if (settled || nextState !== 'active') return;
-                sub.remove();
-                PermissionsAndroid.check(permission)
-                  .then((isGranted) => {
-                    if (settled) return;
-                    settled = true;
-                    resolve(
-                      isGranted
-                        ? PermissionsAndroid.RESULTS.GRANTED
-                        : PermissionsAndroid.RESULTS.DENIED
-                    );
-                  })
-                  .catch(() => {
-                    if (settled) return;
-                    settled = true;
-                    resolve(PermissionsAndroid.RESULTS.DENIED);
-                  });
-              });
+  if (apiLevel >= 31) {
+    return [
+      PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN,
+      PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
+    ];
+  }
 
-              Linking.openSettings().catch(() => {
-                sub.remove();
-                if (settled) return;
-                settled = true;
-                resolve(PermissionsAndroid.RESULTS.DENIED);
-              });
-            },
-          },
-        ],
-        { cancelable: false }
-      );
-    }, 5000);
-
-    PermissionsAndroid.request(permission)
-      .then((result) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(fallbackTimer);
-        resolve(result);
-      })
-      .catch((err) => {
-        logBleError(`PermissionsAndroid.request(${shortName}) error`, err);
-        if (settled) return;
-        settled = true;
-        clearTimeout(fallbackTimer);
-        resolve(PermissionsAndroid.RESULTS.DENIED);
-      });
-  });
+  return [PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION];
 }
 
 /**
- * Checks Android Bluetooth (Nearby Devices) and Location permissions required for BLE.
- * Prevents concurrent permission dialogs, requests only missing permissions,
- * and handles GRANTED, DENIED, and NEVER_ASK_AGAIN per permission without an arbitrary timeout.
+ * Checks whether all required Bluetooth permissions are currently granted without prompting.
+ */
+export async function checkBluetoothPermissionsGranted(): Promise<{
+  granted: boolean;
+  missing: string[];
+  statusMap: Record<string, boolean>;
+}> {
+  if (Platform.OS !== 'android') {
+    return { granted: true, missing: [], statusMap: {} };
+  }
+
+  const required = getRequiredBluetoothPermissions();
+  const statusMap: Record<string, boolean> = {};
+  const missing: string[] = [];
+
+  for (const permission of required) {
+    const isGranted = await PermissionsAndroid.check(permission);
+    statusMap[permission] = isGranted;
+    if (!isGranted) {
+      missing.push(permission);
+    }
+  }
+
+  return {
+    granted: missing.length === 0,
+    missing,
+    statusMap,
+  };
+}
+
+/**
+ * Verifies Android Bluetooth (Nearby Devices) / Location permissions are granted.
+ * If any required permission is missing, stops immediately and throws BluetoothPermissionError
+ * so the UI can direct the user to Android App Settings.
  */
 async function checkAndRequestPermissions(onStatus?: BleStatusCallback): Promise<void> {
   if (Platform.OS !== 'android') {
@@ -174,113 +150,26 @@ async function checkAndRequestPermissions(onStatus?: BleStatusCallback): Promise
     return;
   }
 
-  if (inFlightPermissionRequest) {
-    console.log('[BLE] Permission request already in progress; awaiting existing request.');
-    return inFlightPermissionRequest;
+  const apiLevel =
+    typeof Platform.Version === 'number' ? Platform.Version : Number(Platform.Version);
+  console.log('[BLE] Android API level:', apiLevel);
+  console.log('[BLE] AppState before permission check:', AppState.currentState);
+  onStatus?.(`Android API ${apiLevel} | AppState: ${AppState.currentState}`, 'info');
+
+  const { granted, missing, statusMap } = await checkBluetoothPermissionsGranted();
+  console.log('[BLE] Permission status:', statusMap);
+
+  if (granted) {
+    console.log('[BLE] All required Bluetooth permissions are granted.');
+    onStatus?.('Bluetooth permissions granted ✓', 'success');
+    return;
   }
 
-  inFlightPermissionRequest = (async () => {
-    const apiLevel =
-      typeof Platform.Version === 'number' ? Platform.Version : Number(Platform.Version);
-    console.log('[BLE] Android API level:', apiLevel);
-    console.log('[BLE] AppState before permission check:', AppState.currentState);
-    onStatus?.(`Android API ${apiLevel} | AppState: ${AppState.currentState}`, 'info');
-
-    const nearbyPermissions =
-      apiLevel >= 31
-        ? [
-            PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN,
-            PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
-          ]
-        : [];
-
-    const locationPermission = PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION;
-    const requiredPermissions = [...nearbyPermissions, locationPermission];
-
-    const preCheckStatus: Record<string, boolean> = {};
-    const missingPermissions: typeof requiredPermissions = [];
-
-    for (const permission of requiredPermissions) {
-      const granted = await PermissionsAndroid.check(permission);
-      preCheckStatus[permission] = granted;
-      if (!granted) {
-        missingPermissions.push(permission);
-      }
-    }
-
-    console.log('[BLE] Permission status (before request):', preCheckStatus);
-
-    if (missingPermissions.length === 0) {
-      console.log('[BLE] All required Bluetooth/Location permissions are already granted.');
-      onStatus?.('BLE & Location permissions already granted', 'success');
-      return;
-    }
-
-    if (AppState.currentState !== 'active') {
-      const reason = `AppState is "${AppState.currentState}", so Android cannot display the permission dialog.`;
-      console.error('[BLE ERROR] Permission dialog blocked:', reason);
-      console.log('[BLE] Should open Android settings:', false);
-      throw new Error('Cannot request Bluetooth permissions while app is not active.');
-    }
-
-    console.log('[BLE] Permission request started.');
-    console.log('[BLE] Requesting missing permissions:', missingPermissions);
-
-    const results: Record<string, string> = {};
-    for (const permission of missingPermissions) {
-      const shortName = permission.replace('android.permission.', '');
-      console.log(`[BLE] Requesting permission: ${permission}...`);
-      onStatus?.(`Requesting ${shortName}...`, 'info');
-      const result = await requestSinglePermissionWithFallback(permission, shortName, onStatus);
-      results[permission] = result;
-      console.log(`[BLE] Permission result for ${permission}:`, result);
-      onStatus?.(
-        `${shortName}: ${result}`,
-        result === PermissionsAndroid.RESULTS.GRANTED ? 'success' : 'error'
-      );
-    }
-
-    console.log('[BLE] Permission request completed.');
-
-    const deniedPermissions: string[] = [];
-    const neverAskAgainPermissions: string[] = [];
-
-    for (const permission of missingPermissions) {
-      const result = results[permission];
-
-      if (result === PermissionsAndroid.RESULTS.GRANTED) {
-        continue;
-      }
-      if (result === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN) {
-        neverAskAgainPermissions.push(permission);
-      } else {
-        deniedPermissions.push(permission);
-      }
-    }
-
-    const shouldOpenSettings = neverAskAgainPermissions.length > 0;
-    console.log('[BLE] Should open Android settings:', shouldOpenSettings);
-
-    if (shouldOpenSettings) {
-      const reason = `Permissions set to NEVER_ASK_AGAIN: ${neverAskAgainPermissions.join(', ')}`;
-      console.log('[BLE] Permission denied reason:', reason);
-      throw new Error(
-        'Bluetooth permission permanently denied. Please enable Nearby Devices in Android Settings.'
-      );
-    }
-
-    if (deniedPermissions.length > 0) {
-      const reason = `Permissions denied by user: ${deniedPermissions.join(', ')}`;
-      console.log('[BLE] Permission denied reason:', reason);
-      throw new Error('Bluetooth permission denied.');
-    }
-  })();
-
-  try {
-    await inFlightPermissionRequest;
-  } finally {
-    inFlightPermissionRequest = null;
-  }
+  const missingLabels = missing.map((p) => p.replace('android.permission.', '')).join(', ');
+  console.log('[BLE] Permission denied reason: Missing permissions:', missingLabels);
+  console.log('[BLE] Should open Android settings: true');
+  onStatus?.(`Missing permissions: ${missingLabels}`, 'error');
+  throw new BluetoothPermissionError(BLUETOOTH_SETTINGS_INSTRUCTION);
 }
 
 /**
