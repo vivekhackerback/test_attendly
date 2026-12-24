@@ -8,12 +8,23 @@ export interface StatusLogItem {
   status: LogEntryStatus;
 }
 
+export interface BleStageStatuses {
+  permission: 'Not checked' | 'Granted' | 'Denied';
+  adapter: 'Unknown' | 'ON' | 'OFF';
+  scanning: 'Idle' | 'Searching' | 'Found' | 'Timeout';
+  connection: 'Disconnected' | 'Connected';
+  transmission: 'Pending' | 'Success' | 'Failed';
+  ack: 'Pending' | 'Received' | 'Timeout' | 'Not Supported';
+}
+
 export interface AttendancePayload {
   employee_id: string;
+  device_name: string;
   latitude: number;
   longitude: number;
   gps_status: 'done';
   bluetooth_status: 'done';
-  timestamp: string;
   test_mode: boolean;
+  message: string;
+  timestamp: string;
 }

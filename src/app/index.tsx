@@ -10,19 +10,24 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { DEFAULT_EMPLOYEE_ID } from '../constants/esp32';
+import {
+  DEFAULT_EMPLOYEE_ID,
+  DEFAULT_TEST_MESSAGE,
+  ESP32_CONFIG,
+} from '../constants/esp32';
 import {
   BleDiagnosticSession,
   BLUETOOTH_SETTINGS_INSTRUCTION,
   BluetoothPermissionError,
   checkBluetoothPermissionsGranted,
-  destroyBleManager,
+  cleanupBleSession,
   runBluetoothDiagnostics,
   sendPayloadToEsp32,
 } from '../services/ble';
 import { collectGpsCoordinates } from '../services/gps';
 import {
   AttendancePayload,
+  BleStageStatuses,
   LogEntryStatus,
   SensorCheckStatus,
   StatusLogItem,
@@ -32,6 +37,15 @@ interface NotificationState {
   message: string;
   tone: LogEntryStatus;
 }
+
+const INITIAL_BLE_STAGES: BleStageStatuses = {
+  permission: 'Not checked',
+  adapter: 'Unknown',
+  scanning: 'Idle',
+  connection: 'Disconnected',
+  transmission: 'Pending',
+  ack: 'Pending',
+};
 
 function getStatusLabel(status: SensorCheckStatus): string {
   switch (status) {
@@ -50,6 +64,7 @@ export default function HomeScreen() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [gpsStatus, setGpsStatus] = useState<SensorCheckStatus>('idle');
   const [bluetoothStatus, setBluetoothStatus] = useState<SensorCheckStatus>('idle');
+  const [bleStages, setBleStages] = useState<BleStageStatuses>(INITIAL_BLE_STAGES);
   const [notification, setNotification] = useState<NotificationState | null>(null);
   const [needsBluetoothSettings, setNeedsBluetoothSettings] = useState(false);
   const [statusLog, setStatusLog] = useState<StatusLogItem[]>([]);
@@ -63,6 +78,10 @@ export default function HomeScreen() {
     ]);
   };
 
+  const updateBleStages = (partial: Partial<BleStageStatuses>) => {
+    setBleStages((prev) => ({ ...prev, ...partial }));
+  };
+
   useEffect(() => {
     if (!needsBluetoothSettings) return;
 
@@ -74,6 +93,7 @@ export default function HomeScreen() {
           if (granted) {
             setNeedsBluetoothSettings(false);
             setBluetoothStatus('idle');
+            updateBleStages({ permission: 'Granted' });
             setNotification({
               message: 'Bluetooth permissions granted ✓ Tap SUBMIT TO ESP32 to continue.',
               tone: 'success',
@@ -82,6 +102,7 @@ export default function HomeScreen() {
           } else {
             setNeedsBluetoothSettings(true);
             setBluetoothStatus('failed');
+            updateBleStages({ permission: 'Denied' });
             setNotification({
               message: BLUETOOTH_SETTINGS_INSTRUCTION,
               tone: 'error',
@@ -113,6 +134,7 @@ export default function HomeScreen() {
     setIsProcessing(true);
     setGpsStatus('checking');
     setBluetoothStatus('idle');
+    setBleStages(INITIAL_BLE_STAGES);
     setNeedsBluetoothSettings(false);
     setNotification(null);
     setStatusLog([]);
@@ -135,7 +157,7 @@ export default function HomeScreen() {
         return;
       }
 
-      // Step 2: Detailed Bluetooth Diagnostics
+      // Step 2: Bluetooth Check, Automatic Scan & Connection to ATTENDLY_ESP32
       setBluetoothStatus('checking');
       let bleSession: BleDiagnosticSession;
       try {
@@ -143,15 +165,16 @@ export default function HomeScreen() {
           onStatus: (message, tone = 'info') => {
             appendLog(message, tone);
           },
+          onStage: updateBleStages,
         });
         setBluetoothStatus('done');
         setNotification({ message: 'Bluetooth Done ✓', tone: 'success' });
         appendLog('Bluetooth Done ✓', 'success');
-        appendLog('ESP32 Connected ✓', 'success');
       } catch (err) {
         setBluetoothStatus('failed');
         if (err instanceof BluetoothPermissionError) {
           setNeedsBluetoothSettings(true);
+          updateBleStages({ permission: 'Denied' });
           setNotification({ message: BLUETOOTH_SETTINGS_INSTRUCTION, tone: 'error' });
           appendLog(BLUETOOTH_SETTINGS_INSTRUCTION, 'error');
         } else {
@@ -167,29 +190,46 @@ export default function HomeScreen() {
       try {
         payload = {
           employee_id: DEFAULT_EMPLOYEE_ID,
+          device_name: ESP32_CONFIG.DEVICE_NAME,
           latitude: Number(coords.latitude.toFixed(6)),
           longitude: Number(coords.longitude.toFixed(6)),
           gps_status: 'done',
           bluetooth_status: 'done',
-          timestamp: new Date().toISOString(),
           test_mode: true,
+          message: DEFAULT_TEST_MESSAGE,
+          timestamp: new Date().toISOString(),
         };
         setGeneratedPayload(payload);
         appendLog('JSON Generated ✓', 'success');
       } catch (err) {
-        await destroyBleManager(bleSession.manager, bleSession.device);
+        await cleanupBleSession(bleSession.manager, bleSession.device, updateBleStages);
         throw err;
       }
 
       // Step 4: Send JSON & Wait for ESP32 Acknowledgement
       try {
-        const ack = await sendPayloadToEsp32(payload, bleSession);
-        setEsp32Ack(ack);
-        appendLog('JSON Sent ✓', 'success');
-        setNotification({
-          message: 'Data sent to ESP32 successfully ✓',
-          tone: 'success',
+        const result = await sendPayloadToEsp32(payload, bleSession, {
+          onStatus: (message, tone = 'info') => {
+            appendLog(message, tone);
+          },
+          onStage: updateBleStages,
         });
+
+        if (result.ackStatus === 'Received') {
+          setEsp32Ack(result.ackMessage);
+          appendLog('JSON Sent ✓', 'success');
+          setNotification({
+            message: 'Data sent to ESP32 successfully ✓',
+            tone: 'success',
+          });
+        } else {
+          setEsp32Ack('Not Supported by firmware (BLE write succeeded)');
+          appendLog('BLE write succeeded (ACK not supported by firmware)', 'success');
+          setNotification({
+            message: 'JSON written to ESP32 (ACK not supported by firmware)',
+            tone: 'success',
+          });
+        }
       } catch (err) {
         const reason = err instanceof Error ? err.message : 'JSON transmission failed.';
         setNotification({ message: reason, tone: 'error' });
@@ -213,6 +253,17 @@ export default function HomeScreen() {
           <StatusRow label="GPS Status" status={gpsStatus} />
           <View style={styles.divider} />
           <StatusRow label="Bluetooth Status" status={bluetoothStatus} />
+        </View>
+
+        {/* Detailed BLE Pipeline Statuses */}
+        <View style={styles.sectionCard}>
+          <Text style={styles.sectionTitle}>BLE Pipeline Status</Text>
+          <DetailRow label="Bluetooth Permission" value={bleStages.permission} />
+          <DetailRow label="Bluetooth Adapter" value={bleStages.adapter} />
+          <DetailRow label="Scanning" value={bleStages.scanning} />
+          <DetailRow label="ESP32 Connection" value={bleStages.connection} />
+          <DetailRow label="JSON Transmission" value={bleStages.transmission} />
+          <DetailRow label="ESP32 ACK" value={bleStages.ack} />
         </View>
 
         {/* Single Action Button */}
@@ -346,6 +397,15 @@ function StatusRow({
   );
 }
 
+function DetailRow({ label, value }: { label: string; value: string }) {
+  return (
+    <View style={styles.detailRow}>
+      <Text style={styles.detailLabel}>{label}</Text>
+      <Text style={styles.detailValue}>{value}</Text>
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
@@ -414,6 +474,22 @@ const styles = StyleSheet.create({
   },
   badgeTextChecking: {
     color: '#1D4ED8',
+  },
+  detailRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingVertical: 2,
+  },
+  detailLabel: {
+    fontSize: 13,
+    color: '#475569',
+    fontWeight: '500',
+  },
+  detailValue: {
+    fontSize: 13,
+    color: '#0F172A',
+    fontWeight: '700',
   },
   submitButton: {
     backgroundColor: '#2563EB',

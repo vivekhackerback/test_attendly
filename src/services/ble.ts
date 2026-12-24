@@ -1,40 +1,52 @@
 import { Alert, AppState, Linking, PermissionsAndroid, Platform } from 'react-native';
-import { BleError, BleManager, Device, ScanMode, State, Subscription } from 'react-native-ble-plx';
+import {
+  BleError,
+  BleManager,
+  Characteristic,
+  Device,
+  ScanMode,
+  State,
+  Subscription,
+} from 'react-native-ble-plx';
 import { ESP32_CONFIG } from '../constants/esp32';
-import { AttendancePayload } from '../types/attendance';
+import { AttendancePayload, BleStageStatuses } from '../types/attendance';
 import { base64ToUtf8, utf8ToBase64 } from '../utils/base64';
 
 export interface BleDiagnosticSession {
   manager: BleManager;
   device: Device;
+  writeCharacteristic: Characteristic;
+  hasAckCharacteristic: boolean;
+  negotiatedMtu: number;
 }
 
 export type BleStatusTone = 'info' | 'success' | 'error';
-
 export type BleStatusCallback = (message: string, tone?: BleStatusTone) => void;
+export type BleStageCallback = (partial: Partial<BleStageStatuses>) => void;
 
 export interface BleDiagnosticsOptions {
   onStatus?: BleStatusCallback;
+  onStage?: BleStageCallback;
 }
+
+export interface Esp32TransmitResult {
+  ackStatus: 'Received' | 'Not Supported';
+  ackMessage: string | null;
+  chunksSent: number;
+}
+
+export class BluetoothPermissionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BluetoothPermissionError';
+  }
+}
+
+export const BLUETOOTH_SETTINGS_INSTRUCTION =
+  'Please allow Bluetooth Scan (Nearby Devices) permission in Android App Settings, then return to Test Attendly.';
 
 let sharedBleManager: BleManager | null = null;
 let activeScanInProgress = false;
-
-function getOrCreateBleManager(): BleManager {
-  if (sharedBleManager) {
-    console.log('[BLE] BLE manager initialized: true (reusing existing instance)');
-    return sharedBleManager;
-  }
-  try {
-    sharedBleManager = new BleManager();
-    console.log('[BLE] BLE manager initialized: true (new instance)');
-    return sharedBleManager;
-  } catch (initError) {
-    console.log('[BLE] BLE manager initialized: false');
-    logBleError('BLE manager initialization failed', initError);
-    throw new Error('BLE manager initialization failed.');
-  }
-}
 
 function formatBleErrorDetails(error: unknown): Record<string, unknown> {
   if (error && typeof error === 'object') {
@@ -77,15 +89,21 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
   });
 }
 
-export class BluetoothPermissionError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'BluetoothPermissionError';
+function getOrCreateBleManager(): BleManager {
+  if (sharedBleManager) {
+    console.log('[BLE] BLE manager initialized: true (reusing existing instance)');
+    return sharedBleManager;
+  }
+  try {
+    sharedBleManager = new BleManager();
+    console.log('[BLE] BLE manager initialized: true (new instance)');
+    return sharedBleManager;
+  } catch (initError) {
+    console.log('[BLE] BLE manager initialized: false');
+    logBleError('BLE manager initialization failed', initError);
+    throw new Error('BLE manager initialization failed.');
   }
 }
-
-export const BLUETOOTH_SETTINGS_INSTRUCTION =
-  'Please allow Bluetooth Scan (Nearby Devices) permission in Android App Settings, then return to Test Attendly.';
 
 /**
  * Returns the runtime Android permissions required for BLE on the current OS version.
@@ -140,12 +158,15 @@ export async function checkBluetoothPermissionsGranted(): Promise<{
 
 /**
  * Verifies Android Bluetooth (Nearby Devices) / Location permissions are granted.
- * If any required permission is missing, stops immediately and throws BluetoothPermissionError
- * so the UI can direct the user to Android App Settings.
+ * If any required permission is missing, stops immediately and throws BluetoothPermissionError.
  */
-async function checkAndRequestPermissions(onStatus?: BleStatusCallback): Promise<void> {
+async function checkBluetoothPermissions(
+  onStatus?: BleStatusCallback,
+  onStage?: BleStageCallback
+): Promise<void> {
   if (Platform.OS !== 'android') {
     console.log('[BLE] Permission status: iOS handles BLE permission via Info.plist / adapter state.');
+    onStage?.({ permission: 'Granted' });
     onStatus?.('iOS BLE permissions handled by system', 'info');
     return;
   }
@@ -161,6 +182,7 @@ async function checkAndRequestPermissions(onStatus?: BleStatusCallback): Promise
 
   if (granted) {
     console.log('[BLE] All required Bluetooth permissions are granted.');
+    onStage?.({ permission: 'Granted' });
     onStatus?.('Bluetooth permissions granted ✓', 'success');
     return;
   }
@@ -168,21 +190,25 @@ async function checkAndRequestPermissions(onStatus?: BleStatusCallback): Promise
   const missingLabels = missing.map((p) => p.replace('android.permission.', '')).join(', ');
   console.log('[BLE] Permission denied reason: Missing permissions:', missingLabels);
   console.log('[BLE] Should open Android settings: true');
+  onStage?.({ permission: 'Denied' });
   onStatus?.(`Missing permissions: ${missingLabels}`, 'error');
   throw new BluetoothPermissionError(BLUETOOTH_SETTINGS_INSTRUCTION);
 }
 
 /**
- * Prompts the user with a dialog to enable Bluetooth, attempts native enable / opens
- * Bluetooth settings if needed, and resolves once the adapter reaches PoweredOn.
+ * Prompts the user to enable Bluetooth when PoweredOff and waits until PoweredOn.
  */
-async function promptAndWaitForBluetoothOn(manager: BleManager): Promise<void> {
+async function promptAndWaitForBluetoothOn(
+  manager: BleManager,
+  onStage?: BleStageCallback
+): Promise<void> {
   console.log('[BLE] Bluetooth is OFF. Showing Enable Bluetooth dialog...');
+  onStage?.({ adapter: 'OFF' });
 
   const userAccepted = await new Promise<boolean>((resolve) => {
     Alert.alert(
       'Bluetooth is Turned Off',
-      'Enable Bluetooth to scan for nearby ESP32 devices.',
+      `Enable Bluetooth to scan for ${ESP32_CONFIG.DEVICE_NAME}.`,
       [
         {
           text: 'Cancel',
@@ -214,6 +240,7 @@ async function promptAndWaitForBluetoothOn(manager: BleManager): Promise<void> {
       const stateAfterEnable = await manager.state();
       console.log('[BLE] Bluetooth state after manager.enable():', stateAfterEnable);
       if (stateAfterEnable === State.PoweredOn) {
+        onStage?.({ adapter: 'ON' });
         return;
       }
     } catch (enableErr) {
@@ -242,6 +269,7 @@ async function promptAndWaitForBluetoothOn(manager: BleManager): Promise<void> {
       if (settled) return;
       settled = true;
       cleanup();
+      onStage?.({ adapter: 'ON' });
       resolve();
     };
 
@@ -249,6 +277,7 @@ async function promptAndWaitForBluetoothOn(manager: BleManager): Promise<void> {
       if (settled) return;
       settled = true;
       cleanup();
+      onStage?.({ adapter: 'OFF' });
       reject(new Error(message));
     };
 
@@ -284,10 +313,12 @@ async function promptAndWaitForBluetoothOn(manager: BleManager): Promise<void> {
 }
 
 /**
- * Checks BLE support and waits briefly if adapter state is Unknown/Resetting.
- * Prompts the user to enable Bluetooth if it is PoweredOff.
+ * Verifies BLE support and waits until the adapter reports PoweredOn.
  */
-async function checkBleSupportAndEnabled(manager: BleManager): Promise<void> {
+async function checkBleSupportAndEnabled(
+  manager: BleManager,
+  onStage?: BleStageCallback
+): Promise<void> {
   console.log('[BLE] Checking BLE support and adapter state...');
 
   const currentState = await withTimeout(
@@ -296,22 +327,25 @@ async function checkBleSupportAndEnabled(manager: BleManager): Promise<void> {
     'Timed out reading Bluetooth adapter state.'
   );
 
-  console.log('[BLE] Bluetooth adapter state after permissions granted:', currentState);
+  console.log('[BLE] Bluetooth adapter state:', currentState);
 
   if (currentState === State.PoweredOn) {
+    onStage?.({ adapter: 'ON' });
     return;
   }
 
   if (currentState === State.Unsupported) {
+    onStage?.({ adapter: 'OFF' });
     throw new Error('BLE is not supported on this device.');
   }
 
   if (currentState === State.Unauthorized) {
-    throw new Error('Bluetooth permission denied.');
+    onStage?.({ permission: 'Denied', adapter: 'OFF' });
+    throw new BluetoothPermissionError(BLUETOOTH_SETTINGS_INSTRUCTION);
   }
 
   if (currentState === State.PoweredOff) {
-    await promptAndWaitForBluetoothOn(manager);
+    await promptAndWaitForBluetoothOn(manager, onStage);
     return;
   }
 
@@ -346,22 +380,26 @@ async function checkBleSupportAndEnabled(manager: BleManager): Promise<void> {
       } else if (nextState === State.Unauthorized) {
         settled = true;
         cleanup();
-        reject(new Error('Bluetooth permission denied.'));
+        reject(new BluetoothPermissionError(BLUETOOTH_SETTINGS_INSTRUCTION));
       }
     }, true);
   });
 
   if (readyOrOffState === State.PoweredOff) {
-    await promptAndWaitForBluetoothOn(manager);
+    await promptAndWaitForBluetoothOn(manager, onStage);
+  } else {
+    onStage?.({ adapter: 'ON' });
   }
 }
 
 /**
- * Starts a single BLE scan in LowLatency mode and discovers the configured ESP32 device.
+ * Scans automatically for ATTENDLY_ESP32 by advertised name (or localName) without
+ * requiring a service UUID advertisement filter, and stops immediately upon discovery.
  */
 async function scanForEsp32(
   manager: BleManager,
-  onStatus?: BleStatusCallback
+  onStatus?: BleStatusCallback,
+  onStage?: BleStageCallback
 ): Promise<Device> {
   if (activeScanInProgress) {
     console.log('[BLE] Stopping previous active scan before starting a new one...');
@@ -378,19 +416,17 @@ async function scanForEsp32(
   onStatus?.(`Adapter state before scan: ${stateBeforeScan}`, 'info');
 
   if (stateBeforeScan !== State.PoweredOn) {
-    await checkBleSupportAndEnabled(manager);
+    await checkBleSupportAndEnabled(manager, onStage);
   }
 
+  onStage?.({ scanning: 'Searching' });
+  onStatus?.(`Searching for ${ESP32_CONFIG.DEVICE_NAME}...`, 'info');
   console.log('[BLE] Starting BLE scan...', {
     targetName: ESP32_CONFIG.DEVICE_NAME,
     targetServiceUUID: ESP32_CONFIG.SERVICE_UUID,
     scanMode: 'LowLatency',
     timeoutMs: ESP32_CONFIG.SCAN_TIMEOUT_MS,
   });
-  onStatus?.(
-    `Scanning (${ESP32_CONFIG.SCAN_TIMEOUT_MS / 1000}s) for "${ESP32_CONFIG.DEVICE_NAME}"...`,
-    'info'
-  );
 
   return new Promise<Device>((resolve, reject) => {
     let settled = false;
@@ -408,13 +444,16 @@ async function scanForEsp32(
       if (settled) return;
       settled = true;
       stopScan();
+      onStage?.({ scanning: 'Timeout' });
       console.log('[BLE] ESP32 found: false (scan timed out)');
       console.log(`[BLE] Total unique BLE devices seen during scan: ${seenDevices.size}`);
       onStatus?.(
-        `Scan timed out (saw ${seenDevices.size} BLE device(s), no ESP32 match)`,
+        `Scan timed out after ${ESP32_CONFIG.SCAN_TIMEOUT_MS / 1000}s (saw ${seenDevices.size} device(s))`,
         'error'
       );
-      const timeoutErr = new Error('Bluetooth scan timed out. ESP32 device not found.');
+      const timeoutErr = new Error(
+        `${ESP32_CONFIG.DEVICE_NAME} not found within ${ESP32_CONFIG.SCAN_TIMEOUT_MS / 1000}s.`
+      );
       logBleError('Scan timeout', timeoutErr);
       reject(timeoutErr);
     }, ESP32_CONFIG.SCAN_TIMEOUT_MS);
@@ -430,6 +469,7 @@ async function scanForEsp32(
             settled = true;
             clearTimeout(timeout);
             stopScan();
+            onStage?.({ scanning: 'Timeout' });
             logBleError('BLE scan failed', error);
             reject(new Error(`BLE scan failed: ${error.reason || error.message}`));
             return;
@@ -448,10 +488,6 @@ async function scanForEsp32(
               rssi: device.rssi ?? null,
               serviceUUIDs: device.serviceUUIDs ?? [],
             });
-            onStatus?.(
-              `Found: ${advertisedName || '(unnamed)'} [${device.id}] RSSI ${device.rssi ?? '?'}`,
-              'info'
-            );
           }
 
           const hasMatchingName =
@@ -468,10 +504,8 @@ async function scanForEsp32(
               rssi: device.rssi ?? null,
               matchedBy: hasMatchingName ? 'name' : 'serviceUUID',
             });
-            onStatus?.(
-              `ESP32 matched (${hasMatchingName ? 'name' : 'UUID'}): ${advertisedName || device.id}`,
-              'success'
-            );
+            onStage?.({ scanning: 'Found' });
+            onStatus?.('ESP32 Found ✓', 'success');
             settled = true;
             clearTimeout(timeout);
             stopScan();
@@ -484,6 +518,7 @@ async function scanForEsp32(
       settled = true;
       clearTimeout(timeout);
       stopScan();
+      onStage?.({ scanning: 'Timeout' });
       logBleError('Failed to start BLE scan', startError);
       reject(new Error('Failed to start BLE scan.'));
     }
@@ -491,47 +526,68 @@ async function scanForEsp32(
 }
 
 /**
- * Verifies the required ESP32 GATT service and writable/ack characteristics exist.
+ * Discovers all GATT services and characteristics, logs them, and verifies
+ * the configured writable characteristic and optional ACK characteristic.
  */
-async function verifyEsp32Gatt(device: Device): Promise<void> {
+async function verifyEsp32Gatt(
+  device: Device,
+  onStatus?: BleStatusCallback
+): Promise<{
+  writeCharacteristic: Characteristic;
+  hasAckCharacteristic: boolean;
+}> {
   console.log('[BLE] Discovering GATT services and characteristics...', {
     deviceId: device.id,
-    serviceUUID: ESP32_CONFIG.SERVICE_UUID,
+    configuredServiceUUID: ESP32_CONFIG.SERVICE_UUID,
   });
 
   await device.discoverAllServicesAndCharacteristics();
   const services = await device.services();
-  const targetService = services.find(
-    (s) => s.uuid.toLowerCase() === ESP32_CONFIG.SERVICE_UUID.toLowerCase()
+  console.log(
+    '[BLE] Discovered GATT service UUIDs:',
+    services.map((s) => s.uuid)
   );
 
-  if (!targetService) {
-    console.error('[BLE ERROR] Available services:', services.map((s) => s.uuid));
-    throw new Error('GATT service not found.');
-  }
+  let writeChar: Characteristic | undefined;
+  let hasAckCharacteristic = false;
 
-  const characteristics = await targetService.characteristics();
-  const writeChar = characteristics.find(
-    (c) => c.uuid.toLowerCase() === ESP32_CONFIG.WRITE_CHARACTERISTIC_UUID.toLowerCase()
-  );
-
-  if (!writeChar || (!writeChar.isWritableWithResponse && !writeChar.isWritableWithoutResponse)) {
-    console.error(
-      '[BLE ERROR] Available characteristics:',
-      characteristics.map((c) => ({
+  for (const service of services) {
+    const chars = await service.characteristics();
+    console.log(`[BLE] Service ${service.uuid} characteristics:`, [
+      ...chars.map((c) => ({
         uuid: c.uuid,
-        writableWithResponse: c.isWritableWithResponse,
-        writableWithoutResponse: c.isWritableWithoutResponse,
-        notifiable: c.isNotifiable,
-      }))
-    );
-    throw new Error('Writable characteristic not found.');
+        isWritableWithResponse: c.isWritableWithResponse,
+        isWritableWithoutResponse: c.isWritableWithoutResponse,
+        isNotifiable: c.isNotifiable,
+        isIndicatable: c.isIndicatable,
+      })),
+    ]);
+
+    if (service.uuid.toLowerCase() === ESP32_CONFIG.SERVICE_UUID.toLowerCase()) {
+      writeChar = chars.find(
+        (c) => c.uuid.toLowerCase() === ESP32_CONFIG.WRITE_CHARACTERISTIC_UUID.toLowerCase()
+      );
+      const ackChar = chars.find(
+        (c) => c.uuid.toLowerCase() === ESP32_CONFIG.ACK_CHARACTERISTIC_UUID.toLowerCase()
+      );
+      hasAckCharacteristic = Boolean(ackChar && (ackChar.isNotifiable || ackChar.isIndicatable));
+    }
   }
 
-  console.log('[BLE] GATT service and writable characteristic verified:', {
-    serviceUUID: targetService.uuid,
-    writeCharacteristicUUID: writeChar.uuid,
-  });
+  if (!writeChar) {
+    throw new Error('Configured ESP32 write characteristic not found.');
+  }
+
+  if (!writeChar.isWritableWithResponse && !writeChar.isWritableWithoutResponse) {
+    throw new Error('Configured ESP32 characteristic is not writable.');
+  }
+
+  onStatus?.(
+    `GATT verified (${services.length} services, ACK: ${hasAckCharacteristic ? 'supported' : 'not present'})`,
+    'info'
+  );
+
+  return { writeCharacteristic: writeChar, hasAckCharacteristic };
 }
 
 /**
@@ -543,15 +599,16 @@ export async function runBluetoothDiagnostics(
   options?: BleDiagnosticsOptions
 ): Promise<BleDiagnosticSession> {
   const onStatus = options?.onStatus;
+  const onStage = options?.onStage;
   console.log('========== BLUETOOTH DEBUG START ==========');
   let manager: BleManager | null = null;
   let connectedDevice: Device | null = null;
 
   try {
-    // 1-3. Permissions (Bluetooth, Nearby Devices, Location)
-    await checkAndRequestPermissions(onStatus);
+    // 1. Check Bluetooth permissions
+    await checkBluetoothPermissions(onStatus, onStage);
 
-    // 4. Initialize or reuse BLE Manager
+    // 2. Initialize or reuse BLE Manager
     manager = getOrCreateBleManager();
     const stateAfterInit = await withTimeout(
       manager.state(),
@@ -561,46 +618,60 @@ export async function runBluetoothDiagnostics(
     console.log('[BLE] Bluetooth adapter state after initialization:', stateAfterInit);
     onStatus?.(`BLE manager ready (state: ${stateAfterInit})`, 'info');
 
-    // 5-6. Check BLE support and Bluetooth adapter state
-    await checkBleSupportAndEnabled(manager);
+    // 3. Ensure Bluetooth adapter is PoweredOn
+    await checkBleSupportAndEnabled(manager, onStage);
 
-    // 7-8. Start BLE scan and discover ESP32
-    const discoveredDevice = await scanForEsp32(manager, onStatus);
+    // 4. Scan for ATTENDLY_ESP32
+    const discoveredDevice = await scanForEsp32(manager, onStatus, onStage);
 
-    // 9. Connect to ESP32
+    // 5. Connect automatically to ATTENDLY_ESP32
     console.log('[BLE] Connecting to ESP32...', {
       deviceName: discoveredDevice.name ?? discoveredDevice.localName ?? '(unnamed)',
       deviceId: discoveredDevice.id,
     });
     onStatus?.(`Connecting to ${discoveredDevice.name || discoveredDevice.id}...`, 'info');
+
+    let negotiatedMtu = 23;
     try {
       connectedDevice = await discoveredDevice.connect();
       if (Platform.OS === 'android') {
-        await connectedDevice.requestMTU(ESP32_CONFIG.REQUESTED_MTU).catch((mtuErr) => {
-          logBleError('MTU request warning (continuing)', mtuErr);
-        });
+        connectedDevice = await connectedDevice
+          .requestMTU(ESP32_CONFIG.REQUESTED_MTU)
+          .catch((mtuErr) => {
+            logBleError('MTU request warning (using default MTU)', mtuErr);
+            return connectedDevice!;
+          });
+        negotiatedMtu = connectedDevice.mtu || 23;
       }
+      onStage?.({ connection: 'Connected' });
+      onStatus?.('ESP32 Connected ✓', 'success');
       console.log('[BLE] ESP32 connection succeeded:', {
         deviceId: connectedDevice.id,
+        negotiatedMtu,
       });
     } catch (connError) {
+      onStage?.({ connection: 'Disconnected' });
       logBleError('ESP32 connection rejected', connError);
       throw new Error('ESP32 connection rejected.');
     }
 
-    // 10. Verify GATT service and writable characteristic
-    try {
-      await verifyEsp32Gatt(connectedDevice);
-    } catch (gattError) {
-      logBleError('GATT service/characteristic discovery failed', gattError);
-      throw gattError;
-    }
+    // 6. Discover GATT services & verify writable/ACK characteristics
+    const { writeCharacteristic, hasAckCharacteristic } = await verifyEsp32Gatt(
+      connectedDevice,
+      onStatus
+    );
 
     console.log('[BLE] All Bluetooth diagnostic checks passed.');
-    return { manager, device: connectedDevice };
+    return {
+      manager,
+      device: connectedDevice,
+      writeCharacteristic,
+      hasAckCharacteristic,
+      negotiatedMtu,
+    };
   } catch (error) {
     if (manager) {
-      await destroyBleManager(manager, connectedDevice);
+      await cleanupBleSession(manager, connectedDevice, onStage);
     }
     console.log('========== BLUETOOTH DEBUG END ==========');
     throw error;
@@ -608,10 +679,14 @@ export async function runBluetoothDiagnostics(
 }
 
 /**
- * Cleanly stops active scanning and disconnects the ESP32 device while keeping
- * the shared BleManager reusable across runs.
+ * Cleanly stops active scanning, disconnects the ESP32, and destroys the BleManager
+ * safely so subsequent submissions start cleanly without restarting the app.
  */
-export async function destroyBleManager(manager: BleManager, device?: Device | null): Promise<void> {
+export async function cleanupBleSession(
+  manager: BleManager,
+  device?: Device | null,
+  onStage?: BleStageCallback
+): Promise<void> {
   try {
     if (activeScanInProgress) {
       manager.stopDeviceScan();
@@ -622,99 +697,167 @@ export async function destroyBleManager(manager: BleManager, device?: Device | n
         logBleError('Device disconnect failed', err);
       });
     }
-    console.log('[BLE] BLE scan/connection cleanup completed.');
+    onStage?.({ connection: 'Disconnected' });
+    manager.destroy();
+    if (sharedBleManager === manager) {
+      sharedBleManager = null;
+    }
+    console.log('[BLE] BleManager disconnected and destroyed cleanly.');
   } catch (err) {
     logBleError('BLE cleanup failed', err);
   }
 }
 
 /**
- * Subscribes to the ESP32 acknowledgement characteristic and resolves once a non-empty response arrives.
+ * Writes UTF-8 payload in MTU-safe chunks using Base64 encoding required by react-native-ble-plx.
  */
-function waitForEsp32Ack(
+async function writeUtf8InChunks(
   device: Device,
-  onSubscribed: () => Promise<void>
-): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    let settled = false;
-    let monitorSub: Subscription | null = null;
+  writeChar: Characteristic,
+  jsonString: string,
+  negotiatedMtu: number
+): Promise<number> {
+  const utf8Bytes = new TextEncoder().encode(jsonString);
+  const maxChunkSize = Math.max(20, negotiatedMtu - 3);
+  const chunks: Uint8Array[] = [];
 
-    const cleanup = () => {
-      clearTimeout(timeout);
-      queueMicrotask(() => monitorSub?.remove());
-    };
+  for (let offset = 0; offset < utf8Bytes.length; offset += maxChunkSize) {
+    chunks.push(utf8Bytes.slice(offset, offset + maxChunkSize));
+  }
 
-    const timeout = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      const timeoutErr = new Error('Timed out waiting for ESP32 acknowledgement.');
-      logBleError('ESP32 ack timeout', timeoutErr);
-      reject(timeoutErr);
-    }, ESP32_CONFIG.ACK_TIMEOUT_MS);
-
-    monitorSub = device.monitorCharacteristicForService(
-      ESP32_CONFIG.SERVICE_UUID,
-      ESP32_CONFIG.ACK_CHARACTERISTIC_UUID,
-      (error, characteristic) => {
-        if (settled) return;
-
-        if (error) {
-          settled = true;
-          cleanup();
-          logBleError('ESP32 ack monitor error', error);
-          reject(new Error('JSON transmission failed.'));
-          return;
-        }
-
-        if (characteristic?.value) {
-          const decoded = base64ToUtf8(characteristic.value).trim();
-          if (decoded.length > 0) {
-            console.log('[BLE] ESP32 acknowledgement received:', decoded);
-            settled = true;
-            cleanup();
-            resolve(decoded);
-          }
-        }
-      }
-    );
-
-    onSubscribed().catch((writeError: unknown) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      logBleError('Characteristic write failed', writeError);
-      reject(new Error('JSON transmission failed.'));
-    });
+  console.log('[BLE] Writing JSON payload to ESP32...', {
+    totalBytes: utf8Bytes.length,
+    maxChunkBytes: maxChunkSize,
+    chunkCount: chunks.length,
+    characteristicUUID: writeChar.uuid,
+    withResponse: writeChar.isWritableWithResponse,
   });
+
+  const decoder = new TextDecoder();
+  for (let i = 0; i < chunks.length; i++) {
+    const chunkText = decoder.decode(chunks[i]);
+    const base64Chunk = utf8ToBase64(chunkText);
+
+    if (writeChar.isWritableWithResponse) {
+      await device.writeCharacteristicWithResponseForService(
+        ESP32_CONFIG.SERVICE_UUID,
+        writeChar.uuid,
+        base64Chunk
+      );
+    } else {
+      await device.writeCharacteristicWithoutResponseForService(
+        ESP32_CONFIG.SERVICE_UUID,
+        writeChar.uuid,
+        base64Chunk
+      );
+    }
+    console.log(`[BLE] Sent chunk ${i + 1}/${chunks.length} (${chunks[i].length} bytes)`);
+  }
+
+  return chunks.length;
 }
 
 /**
- * Sends the attendance JSON payload to the already-verified ESP32 BLE session,
- * waits for acknowledgement, and destroys the BleManager afterwards.
+ * Sends the dummy JSON payload to the connected ESP32, waits for ACK if supported,
+ * and cleans up all BLE resources afterwards.
  */
 export async function sendPayloadToEsp32(
   payload: AttendancePayload,
-  session: BleDiagnosticSession
-): Promise<string> {
-  const { manager, device } = session;
+  session: BleDiagnosticSession,
+  options?: BleDiagnosticsOptions
+): Promise<Esp32TransmitResult> {
+  const { manager, device, writeCharacteristic, hasAckCharacteristic, negotiatedMtu } = session;
+  const onStatus = options?.onStatus;
+  const onStage = options?.onStage;
+  const jsonString = JSON.stringify(payload);
+
   try {
-    const jsonString = JSON.stringify(payload);
-    const encodedPayload = utf8ToBase64(jsonString);
-    console.log('[BLE] Writing JSON payload to ESP32 characteristic...', {
-      bytes: jsonString.length,
-      characteristicUUID: ESP32_CONFIG.WRITE_CHARACTERISTIC_UUID,
+    onStage?.({ transmission: 'Pending' });
+
+    if (!hasAckCharacteristic) {
+      onStage?.({ ack: 'Not Supported' });
+      const chunksSent = await writeUtf8InChunks(
+        device,
+        writeCharacteristic,
+        jsonString,
+        negotiatedMtu
+      );
+      onStage?.({ transmission: 'Success' });
+      onStatus?.('JSON written to ESP32 (firmware ACK not supported)', 'success');
+      return { ackStatus: 'Not Supported', ackMessage: null, chunksSent };
+    }
+
+    let ackSubscription: Subscription | null = null;
+    let chunksSent = 0;
+
+    const ackMessage = await new Promise<string>((resolve, reject) => {
+      let settled = false;
+
+      const cleanupSub = () => {
+        clearTimeout(timeout);
+        queueMicrotask(() => ackSubscription?.remove());
+      };
+
+      const timeout = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanupSub();
+        onStage?.({ ack: 'Timeout' });
+        const timeoutErr = new Error('Timed out waiting for ESP32 acknowledgement.');
+        logBleError('ESP32 ACK timeout', timeoutErr);
+        reject(timeoutErr);
+      }, ESP32_CONFIG.ACK_TIMEOUT_MS);
+
+      ackSubscription = device.monitorCharacteristicForService(
+        ESP32_CONFIG.SERVICE_UUID,
+        ESP32_CONFIG.ACK_CHARACTERISTIC_UUID,
+        (error, characteristic) => {
+          if (settled) return;
+
+          if (error) {
+            settled = true;
+            cleanupSub();
+            onStage?.({ ack: 'Timeout' });
+            logBleError('ESP32 ACK monitor error', error);
+            reject(new Error('Failed while waiting for ESP32 acknowledgement.'));
+            return;
+          }
+
+          if (characteristic?.value) {
+            const decoded = base64ToUtf8(characteristic.value).trim();
+            if (decoded.length > 0) {
+              console.log('[BLE] ESP32 ACK received:', decoded);
+              onStage?.({ ack: 'Received' });
+              settled = true;
+              cleanupSub();
+              resolve(decoded);
+            }
+          }
+        }
+      );
+
+      writeUtf8InChunks(device, writeCharacteristic, jsonString, negotiatedMtu)
+        .then((count) => {
+          chunksSent = count;
+          onStage?.({ transmission: 'Success' });
+          onStatus?.(`JSON written (${count} chunk(s)); waiting for ESP32 ACK...`, 'info');
+        })
+        .catch((writeError: unknown) => {
+          if (settled) return;
+          settled = true;
+          cleanupSub();
+          onStage?.({ transmission: 'Failed' });
+          logBleError('Characteristic write failed', writeError);
+          reject(new Error('JSON transmission failed.'));
+        });
     });
 
-    return await waitForEsp32Ack(device, async () => {
-      await device.writeCharacteristicWithResponseForService(
-        ESP32_CONFIG.SERVICE_UUID,
-        ESP32_CONFIG.WRITE_CHARACTERISTIC_UUID,
-        encodedPayload
-      );
-    });
+    return { ackStatus: 'Received', ackMessage, chunksSent };
+  } catch (err) {
+    onStage?.({ transmission: 'Failed' });
+    throw err;
   } finally {
-    await destroyBleManager(manager, device);
+    await cleanupBleSession(manager, device, onStage);
     console.log('========== BLUETOOTH DEBUG END ==========');
   }
 }
