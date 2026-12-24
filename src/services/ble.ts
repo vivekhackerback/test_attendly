@@ -9,6 +9,14 @@ export interface BleDiagnosticSession {
   device: Device;
 }
 
+export type BleStatusTone = 'info' | 'success' | 'error';
+
+export type BleStatusCallback = (message: string, tone?: BleStatusTone) => void;
+
+export interface BleDiagnosticsOptions {
+  onStatus?: BleStatusCallback;
+}
+
 let sharedBleManager: BleManager | null = null;
 let activeScanInProgress = false;
 let inFlightPermissionRequest: Promise<void> | null = null;
@@ -70,14 +78,99 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
   });
 }
 
+async function requestSinglePermissionWithFallback(
+  permission: (typeof PermissionsAndroid.PERMISSIONS)[keyof typeof PermissionsAndroid.PERMISSIONS],
+  shortName: string,
+  onStatus?: BleStatusCallback
+): Promise<string> {
+  // Allow MainActivity focus to settle after any preceding GPS permission dialog
+  await new Promise((resolve) => setTimeout(resolve, 150));
+
+  return new Promise<string>((resolve) => {
+    let settled = false;
+
+    const fallbackTimer = setTimeout(() => {
+      if (settled) return;
+      console.warn(
+        `[BLE] PermissionsAndroid.request(${shortName}) did not return within 5s; offering App Settings fallback.`
+      );
+      onStatus?.(`${shortName} prompt stalled — tap Open Settings to allow`, 'error');
+
+      Alert.alert(
+        'Nearby Devices Permission Required',
+        `Please allow "${shortName}" (Nearby devices) in Android App Settings, then return to Test Attendly.`,
+        [
+          {
+            text: 'Cancel',
+            style: 'cancel',
+            onPress: () => {
+              if (settled) return;
+              settled = true;
+              resolve(PermissionsAndroid.RESULTS.DENIED);
+            },
+          },
+          {
+            text: 'Open Settings',
+            onPress: () => {
+              const sub = AppState.addEventListener('change', (nextState) => {
+                if (settled || nextState !== 'active') return;
+                sub.remove();
+                PermissionsAndroid.check(permission)
+                  .then((isGranted) => {
+                    if (settled) return;
+                    settled = true;
+                    resolve(
+                      isGranted
+                        ? PermissionsAndroid.RESULTS.GRANTED
+                        : PermissionsAndroid.RESULTS.DENIED
+                    );
+                  })
+                  .catch(() => {
+                    if (settled) return;
+                    settled = true;
+                    resolve(PermissionsAndroid.RESULTS.DENIED);
+                  });
+              });
+
+              Linking.openSettings().catch(() => {
+                sub.remove();
+                if (settled) return;
+                settled = true;
+                resolve(PermissionsAndroid.RESULTS.DENIED);
+              });
+            },
+          },
+        ],
+        { cancelable: false }
+      );
+    }, 5000);
+
+    PermissionsAndroid.request(permission)
+      .then((result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(fallbackTimer);
+        resolve(result);
+      })
+      .catch((err) => {
+        logBleError(`PermissionsAndroid.request(${shortName}) error`, err);
+        if (settled) return;
+        settled = true;
+        clearTimeout(fallbackTimer);
+        resolve(PermissionsAndroid.RESULTS.DENIED);
+      });
+  });
+}
+
 /**
  * Checks Android Bluetooth (Nearby Devices) and Location permissions required for BLE.
  * Prevents concurrent permission dialogs, requests only missing permissions,
  * and handles GRANTED, DENIED, and NEVER_ASK_AGAIN per permission without an arbitrary timeout.
  */
-async function checkAndRequestPermissions(): Promise<void> {
+async function checkAndRequestPermissions(onStatus?: BleStatusCallback): Promise<void> {
   if (Platform.OS !== 'android') {
     console.log('[BLE] Permission status: iOS handles BLE permission via Info.plist / adapter state.');
+    onStatus?.('iOS BLE permissions handled by system', 'info');
     return;
   }
 
@@ -91,6 +184,7 @@ async function checkAndRequestPermissions(): Promise<void> {
       typeof Platform.Version === 'number' ? Platform.Version : Number(Platform.Version);
     console.log('[BLE] Android API level:', apiLevel);
     console.log('[BLE] AppState before permission check:', AppState.currentState);
+    onStatus?.(`Android API ${apiLevel} | AppState: ${AppState.currentState}`, 'info');
 
     const nearbyPermissions =
       apiLevel >= 31
@@ -118,6 +212,7 @@ async function checkAndRequestPermissions(): Promise<void> {
 
     if (missingPermissions.length === 0) {
       console.log('[BLE] All required Bluetooth/Location permissions are already granted.');
+      onStatus?.('BLE & Location permissions already granted', 'success');
       return;
     }
 
@@ -133,10 +228,16 @@ async function checkAndRequestPermissions(): Promise<void> {
 
     const results: Record<string, string> = {};
     for (const permission of missingPermissions) {
+      const shortName = permission.replace('android.permission.', '');
       console.log(`[BLE] Requesting permission: ${permission}...`);
-      const result = await PermissionsAndroid.request(permission);
+      onStatus?.(`Requesting ${shortName}...`, 'info');
+      const result = await requestSinglePermissionWithFallback(permission, shortName, onStatus);
       results[permission] = result;
       console.log(`[BLE] Permission result for ${permission}:`, result);
+      onStatus?.(
+        `${shortName}: ${result}`,
+        result === PermissionsAndroid.RESULTS.GRANTED ? 'success' : 'error'
+      );
     }
 
     console.log('[BLE] Permission request completed.');
@@ -369,7 +470,10 @@ async function checkBleSupportAndEnabled(manager: BleManager): Promise<void> {
 /**
  * Starts a single BLE scan in LowLatency mode and discovers the configured ESP32 device.
  */
-async function scanForEsp32(manager: BleManager): Promise<Device> {
+async function scanForEsp32(
+  manager: BleManager,
+  onStatus?: BleStatusCallback
+): Promise<Device> {
   if (activeScanInProgress) {
     console.log('[BLE] Stopping previous active scan before starting a new one...');
     manager.stopDeviceScan();
@@ -382,6 +486,7 @@ async function scanForEsp32(manager: BleManager): Promise<Device> {
     'Timed out reading Bluetooth adapter state before scanning.'
   );
   console.log('[BLE] Bluetooth adapter state before scanning:', stateBeforeScan);
+  onStatus?.(`Adapter state before scan: ${stateBeforeScan}`, 'info');
 
   if (stateBeforeScan !== State.PoweredOn) {
     await checkBleSupportAndEnabled(manager);
@@ -393,6 +498,10 @@ async function scanForEsp32(manager: BleManager): Promise<Device> {
     scanMode: 'LowLatency',
     timeoutMs: ESP32_CONFIG.SCAN_TIMEOUT_MS,
   });
+  onStatus?.(
+    `Scanning (${ESP32_CONFIG.SCAN_TIMEOUT_MS / 1000}s) for "${ESP32_CONFIG.DEVICE_NAME}"...`,
+    'info'
+  );
 
   return new Promise<Device>((resolve, reject) => {
     let settled = false;
@@ -412,6 +521,10 @@ async function scanForEsp32(manager: BleManager): Promise<Device> {
       stopScan();
       console.log('[BLE] ESP32 found: false (scan timed out)');
       console.log(`[BLE] Total unique BLE devices seen during scan: ${seenDevices.size}`);
+      onStatus?.(
+        `Scan timed out (saw ${seenDevices.size} BLE device(s), no ESP32 match)`,
+        'error'
+      );
       const timeoutErr = new Error('Bluetooth scan timed out. ESP32 device not found.');
       logBleError('Scan timeout', timeoutErr);
       reject(timeoutErr);
@@ -446,6 +559,10 @@ async function scanForEsp32(manager: BleManager): Promise<Device> {
               rssi: device.rssi ?? null,
               serviceUUIDs: device.serviceUUIDs ?? [],
             });
+            onStatus?.(
+              `Found: ${advertisedName || '(unnamed)'} [${device.id}] RSSI ${device.rssi ?? '?'}`,
+              'info'
+            );
           }
 
           const hasMatchingName =
@@ -462,6 +579,10 @@ async function scanForEsp32(manager: BleManager): Promise<Device> {
               rssi: device.rssi ?? null,
               matchedBy: hasMatchingName ? 'name' : 'serviceUUID',
             });
+            onStatus?.(
+              `ESP32 matched (${hasMatchingName ? 'name' : 'UUID'}): ${advertisedName || device.id}`,
+              'success'
+            );
             settled = true;
             clearTimeout(timeout);
             stopScan();
@@ -529,14 +650,17 @@ async function verifyEsp32Gatt(device: Device): Promise<void> {
  * permissions, BLE support, adapter state, BleManager init, scan, ESP32 discovery,
  * connection, and GATT service/characteristic verification.
  */
-export async function runBluetoothDiagnostics(): Promise<BleDiagnosticSession> {
+export async function runBluetoothDiagnostics(
+  options?: BleDiagnosticsOptions
+): Promise<BleDiagnosticSession> {
+  const onStatus = options?.onStatus;
   console.log('========== BLUETOOTH DEBUG START ==========');
   let manager: BleManager | null = null;
   let connectedDevice: Device | null = null;
 
   try {
     // 1-3. Permissions (Bluetooth, Nearby Devices, Location)
-    await checkAndRequestPermissions();
+    await checkAndRequestPermissions(onStatus);
 
     // 4. Initialize or reuse BLE Manager
     manager = getOrCreateBleManager();
@@ -546,18 +670,20 @@ export async function runBluetoothDiagnostics(): Promise<BleDiagnosticSession> {
       'Timed out reading Bluetooth adapter state after initialization.'
     );
     console.log('[BLE] Bluetooth adapter state after initialization:', stateAfterInit);
+    onStatus?.(`BLE manager ready (state: ${stateAfterInit})`, 'info');
 
     // 5-6. Check BLE support and Bluetooth adapter state
     await checkBleSupportAndEnabled(manager);
 
     // 7-8. Start BLE scan and discover ESP32
-    const discoveredDevice = await scanForEsp32(manager);
+    const discoveredDevice = await scanForEsp32(manager, onStatus);
 
     // 9. Connect to ESP32
     console.log('[BLE] Connecting to ESP32...', {
       deviceName: discoveredDevice.name ?? discoveredDevice.localName ?? '(unnamed)',
       deviceId: discoveredDevice.id,
     });
+    onStatus?.(`Connecting to ${discoveredDevice.name || discoveredDevice.id}...`, 'info');
     try {
       connectedDevice = await discoveredDevice.connect();
       if (Platform.OS === 'android') {

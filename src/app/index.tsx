@@ -88,7 +88,11 @@ export default function HomeScreen() {
       setBluetoothStatus('checking');
       let bleSession: BleDiagnosticSession;
       try {
-        bleSession = await runBluetoothDiagnostics();
+        bleSession = await runBluetoothDiagnostics({
+          onStatus: (message, tone = 'info') => {
+            appendLog(message, tone);
+          },
+        });
         setBluetoothStatus('done');
         setNotification({ message: 'Bluetooth Done ✓', tone: 'success' });
         appendLog('Bluetooth Done ✓', 'success');
@@ -208,7 +212,11 @@ export default function HomeScreen() {
                 key={entry.id}
                 style={[
                   styles.logItem,
-                  entry.status === 'error' ? styles.logError : styles.logSuccess,
+                  entry.status === 'error'
+                    ? styles.logError
+                    : entry.status === 'info'
+                      ? styles.logInfo
+                      : styles.logSuccess,
                 ]}
               >
                 • {entry.label}
@@ -413,6 +421,9 @@ const styles = StyleSheet.create({
   },
   logSuccess: {
     color: '#166534',
+  },
+  logInfo: {
+    color: '#1E40AF',
   },
   logError: {
     color: '#991B1B',
