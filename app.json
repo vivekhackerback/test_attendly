@@ -42,7 +42,8 @@
       [
         "react-native-ble-plx",
         {
-          "isBackgroundEnabled": false,
+          "isBackgroundEnabled": true,
+          "modes": ["central"],
           "neverForLocation": true,
           "bluetoothAlwaysPermission": "Allow Test Attendly to use Bluetooth to connect and send attendance data to the ESP32 device."
         }

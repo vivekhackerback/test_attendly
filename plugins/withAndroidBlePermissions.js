@@ -49,9 +49,32 @@ function withAndroidBlePermissions(config) {
       'tools:targetApi': '31',
     });
     upsertPermission('android.permission.BLUETOOTH_CONNECT');
+    upsertPermission('android.permission.BLUETOOTH_ADVERTISE');
+
+    // Foreground service permissions for background BLE presence advertising
+    upsertPermission('android.permission.FOREGROUND_SERVICE');
+    upsertPermission('android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE');
+    upsertPermission('android.permission.POST_NOTIFICATIONS');
 
     // Fine location required for GPS attendance check (and BLE on Android <= 11)
     upsertPermission('android.permission.ACCESS_FINE_LOCATION');
+
+    const application = manifest.manifest.application?.[0];
+    if (application) {
+      if (!Array.isArray(application.service)) {
+        application.service = [];
+      }
+      const serviceName = '.ble.BleAdvertisingService';
+      if (!application.service.find((s) => s.$ && s.$['android:name'] === serviceName)) {
+        application.service.push({
+          $: {
+            'android:name': serviceName,
+            'android:exported': 'false',
+            'android:foregroundServiceType': 'connectedDevice',
+          },
+        });
+      }
+    }
 
     return modConfig;
   });
